@@ -6019,6 +6019,47 @@ def _gdscript_augment(path: Path, result: dict) -> None:
 
     walk(root)
 
+    # ── Pass 2: signal emit/connect flow edges ───────────────────────────────
+    # walk_calls (in _extract_generic) runs before signal nodes exist, so the
+    # emit/connect flow is detected here, after Pass 1 created the signal nodes.
+    stem = _file_stem(path)
+
+    def signal_nid_for(name: str) -> str:
+        return _make_id(str_path, "signal", name)
+
+    def func_nid_for(name: str) -> str:
+        return _make_id(stem, name)
+
+    def add_flow_edge(src: str, tgt: str, relation: str, line: int) -> None:
+        # No dangling edges: both endpoints must already exist as nodes.
+        if src not in seen or tgt not in seen:
+            return
+        edges.append({
+            "source": src, "target": tgt, "relation": relation,
+            "confidence": "EXTRACTED", "source_file": str_path,
+            "source_location": f"L{line}", "weight": 1.0,
+        })
+
+    def walk_signals(node, current_func: str | None) -> None:
+        t = node.type
+        if t == "function_definition":
+            nm = node.child_by_field_name("name")
+            current_func = text(nm) if nm is not None else current_func
+        elif t == "attribute_call":
+            callee = node.children[0] if node.children else None
+            if (callee is not None and callee.type == "identifier"
+                    and node.parent is not None and node.parent.type == "attribute"):
+                verb = text(callee)
+                recv = node.parent.children[0] if node.parent.children else None
+                sig_name = text(recv) if (recv is not None and recv.type == "identifier") else None
+                if sig_name is not None and verb == "emit" and current_func is not None:
+                    add_flow_edge(func_nid_for(current_func), signal_nid_for(sig_name),
+                                  "emits", node.start_point[0] + 1)
+        for c in node.children:
+            walk_signals(c, current_func)
+
+    walk_signals(root, None)
+
 
 def extract_gdscript(path: Path) -> dict:
     """Extract functions, inner classes, calls, inheritance (``extends``), the

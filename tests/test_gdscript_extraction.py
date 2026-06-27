@@ -366,3 +366,18 @@ def test_tscn_connection_disambiguates_via_imports_from(tmp_path):
                if e["relation"] == "calls"]
     assert any(t.endswith("a.gd") for t in targets), "did not resolve to imported a.gd"
     assert not any(t.endswith("b.gd") for t in targets), "wrongly resolved to b.gd"
+
+
+# ── v3 Slice B: signal emit/connect flow edges ───────────────────────────────
+
+def test_signal_emit_creates_emits_edge(tmp_path):
+    from graphify.extract import _file_stem
+    gd = tmp_path / "enemy.gd"
+    gd.write_text("extends Node\n\nsignal died\n\nfunc die():\n\tdied.emit()\n")
+    result = extract_gdscript(gd)
+    signal_nid = _make_id(str(gd), "signal", "died")
+    func_nid = _make_id(_file_stem(gd), "die")
+    emits = [e for e in result["edges"]
+             if e["relation"] == "emits" and e["source"] == func_nid
+             and e["target"] == signal_nid]
+    assert emits, "die() -> died emits edge missing"
