@@ -6055,6 +6055,16 @@ def _gdscript_augment(path: Path, result: dict) -> None:
                 if sig_name is not None and verb == "emit" and current_func is not None:
                     add_flow_edge(func_nid_for(current_func), signal_nid_for(sig_name),
                                   "emits", node.start_point[0] + 1)
+                elif sig_name is not None and verb == "connect":
+                    # First identifier argument is the callback method name.
+                    # Non-identifier callbacks (Callable(...), lambdas) are skipped.
+                    args = node.child_by_field_name("arguments")
+                    cb = None
+                    if args is not None:
+                        cb = next((text(c) for c in args.children if c.type == "identifier"), None)
+                    if cb is not None:
+                        add_flow_edge(signal_nid_for(sig_name), func_nid_for(cb),
+                                      "connected_to", node.start_point[0] + 1)
         for c in node.children:
             walk_signals(c, current_func)
 

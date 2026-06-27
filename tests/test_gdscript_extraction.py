@@ -381,3 +381,20 @@ def test_signal_emit_creates_emits_edge(tmp_path):
              if e["relation"] == "emits" and e["source"] == func_nid
              and e["target"] == signal_nid]
     assert emits, "die() -> died emits edge missing"
+
+
+def test_signal_connect_creates_connected_to_edge(tmp_path):
+    from graphify.extract import _file_stem
+    gd = tmp_path / "boss.gd"
+    gd.write_text(
+        "extends Node\n\nsignal died\n\n"
+        "func _ready():\n\tdied.connect(_on_died)\n\n"
+        "func _on_died():\n\tpass\n"
+    )
+    result = extract_gdscript(gd)
+    signal_nid = _make_id(str(gd), "signal", "died")
+    cb_nid = _make_id(_file_stem(gd), "_on_died")
+    conn = [e for e in result["edges"]
+            if e["relation"] == "connected_to" and e["source"] == signal_nid
+            and e["target"] == cb_nid]
+    assert conn, "died -> _on_died connected_to edge missing"
