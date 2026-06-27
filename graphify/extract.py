@@ -6029,6 +6029,102 @@ def extract_gdscript(path: Path) -> dict:
     return result
 
 
+# ── Godot scene/resource extractor (.tscn/.tres, regex — no grammar) ──────────
+_TSCN_SECTION_RE       = re.compile(r'^\s*\[([a-z_]+)\b([^\]]*)\]\s*$')
+_TSCN_ATTR_RE          = re.compile(r'(\w+)\s*=\s*"([^"]*)"')
+_TSCN_SCRIPT_ASSIGN_RE = re.compile(r'^\s*script\s*=\s*ExtResource\s*\(\s*"?([^")]+)"?\s*\)')
+_TSCN_INSTANCE_RE      = re.compile(r'instance\s*=\s*ExtResource\s*\(\s*"?([^")]+)"?\s*\)')
+
+
+def _godot_resolve_res_path(raw: str, current: Path) -> Path | None:
+    """Resolve a Godot ``res://foo/bar`` path against the nearest ``project.godot``
+    upward from ``current``. Returns ``None`` for non-``res://`` paths or when no
+    project root is found."""
+    if not raw.startswith("res://"):
+        return None
+    proj_root = next((p for p in (current.parent, *current.parents)
+                      if (p / "project.godot").exists()), None)
+    if proj_root is None:
+        return None
+    return proj_root / raw[len("res://"):]
+
+
+def extract_gd_scene(path: Path) -> dict:
+    """Extract cross-file structure from a Godot ``.tscn``/``.tres`` file (regex):
+
+    - ``[ext_resource path=res://x]``      → ``imports_from`` edge (scene → x)
+    - ``[node instance=ExtResource("N")]`` → ``instances`` edge (scene → sub-scene)
+    - ``[connection signal=S method=M]``   → deferred ``raw_call`` (callee=M),
+      resolved by the shared cross-file pass via the scene's ``imports_from`` evidence.
+    """
+    str_path = str(path)
+    file_nid = _make_id(str_path)
+    nodes: list[dict] = [{
+        "id": file_nid, "label": path.name, "file_type": "code",
+        "source_file": str_path, "source_location": "L1",
+    }]
+    edges: list[dict] = []
+    raw_calls: list[dict] = []
+    ext_resources: dict[str, Path] = {}  # ext_resource id → resolved target Path
+
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except Exception as e:  # noqa: BLE001
+        return {"nodes": nodes, "edges": edges, "raw_calls": raw_calls, "error": str(e)}
+
+    def add_import(target: Path, line: int) -> None:
+        edges.append({
+            "source": file_nid, "target": _make_id(str(target)),
+            "relation": "imports_from", "confidence": "EXTRACTED",
+            "source_file": str_path, "source_location": f"L{line}", "weight": 1.0,
+        })
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        m = _TSCN_SECTION_RE.match(line)
+        if not m:
+            continue
+        section, header = m.group(1), m.group(2)
+        attrs = dict(_TSCN_ATTR_RE.findall(header))
+        if section == "ext_resource":
+            resolved = _godot_resolve_res_path(attrs.get("path", ""), path)
+            if resolved is not None:
+                if "id" in attrs:
+                    ext_resources[attrs["id"]] = resolved
+                add_import(resolved, lineno)
+        elif section == "node":
+            inst = _TSCN_INSTANCE_RE.search(header)
+            if inst is not None:
+                target = ext_resources.get(inst.group(1))
+                if target is not None:
+                    edges.append({
+                        "source": file_nid, "target": _make_id(str(target)),
+                        "relation": "instances", "confidence": "EXTRACTED",
+                        "source_file": str_path, "source_location": f"L{lineno}",
+                        "weight": 1.0,
+                    })
+        elif section == "connection":
+            method = attrs.get("method")
+            if method:
+                raw_calls.append({
+                    "caller_nid": file_nid,
+                    "callee": method,
+                    "source_file": str_path,
+                    "source_location": f"L{lineno}",
+                })
+
+    return {"nodes": nodes, "edges": edges, "raw_calls": raw_calls}
+
+
+def extract_tscn(path: Path) -> dict:
+    """Godot scene file (.tscn). See :func:`extract_gd_scene`."""
+    return extract_gd_scene(path)
+
+
+def extract_tres(path: Path) -> dict:
+    """Godot resource file (.tres). See :func:`extract_gd_scene`."""
+    return extract_gd_scene(path)
+
+
 # ── Julia extractor (custom walk) ────────────────────────────────────────────
 
 def extract_julia(path: Path) -> dict:
@@ -13074,6 +13170,8 @@ _DISPATCH: dict[str, Any] = {
     ".php": extract_php,
     ".swift": extract_swift,
     ".gd": extract_gdscript,
+    ".tscn": extract_tscn,
+    ".tres": extract_tres,
     ".lua": extract_lua,
     ".luau": extract_lua,
     ".toc": extract_lua,

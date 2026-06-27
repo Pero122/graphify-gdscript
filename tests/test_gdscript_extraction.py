@@ -263,3 +263,33 @@ def test_lowercase_receiver_not_cross_file_resolved(tmp_path):
 def test_tscn_tres_in_code_extensions():
     assert ".tscn" in CODE_EXTENSIONS
     assert ".tres" in CODE_EXTENSIONS
+
+
+def test_tscn_ext_resource_script_creates_imports_from_edge(tmp_path):
+    from graphify.extract import extract_tscn
+    (tmp_path / "project.godot").write_text("config_version=5\n")
+    (tmp_path / "player.gd").write_text("extends Node\n")
+    scene = tmp_path / "player.tscn"
+    scene.write_text(
+        '[gd_scene load_steps=2 format=3]\n\n'
+        '[ext_resource type="Script" path="res://player.gd" id="1_abc"]\n\n'
+        '[node name="Player" type="Node"]\n'
+    )
+    result = extract_tscn(scene)
+    targets = {e["target"] for e in result["edges"] if e["relation"] == "imports_from"}
+    assert _make_id(str(tmp_path / "player.gd")) in targets
+
+
+def test_tres_ext_resource_creates_imports_from_edge(tmp_path):
+    from graphify.extract import extract_tres
+    (tmp_path / "project.godot").write_text("config_version=5\n")
+    (tmp_path / "stats.gd").write_text("extends Resource\n")
+    res = tmp_path / "enemy.tres"
+    res.write_text(
+        '[gd_resource type="Resource" load_steps=2 format=3]\n\n'
+        '[ext_resource type="Script" path="res://stats.gd" id="1_def"]\n\n'
+        '[resource]\n'
+    )
+    result = extract_tres(res)
+    targets = {e["target"] for e in result["edges"] if e["relation"] == "imports_from"}
+    assert _make_id(str(tmp_path / "stats.gd")) in targets
