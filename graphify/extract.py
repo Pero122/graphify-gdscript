@@ -58,14 +58,27 @@ def _safe_extract(extractor: Callable, path: Path) -> dict:
 
 
 
+_EXT_TAGGED_FILE_SUFFIXES = (".tscn", ".tres")
+
+
 def _file_node_id(rel_path: Path) -> str:
     """File-level node ID matching the skill.md spec: ``{parent_dir}_{stem}`` —
     one parent directory level, no extension. ``rel_path`` MUST be relative to
     the project root so top-level files collapse to a bare stem (``setup.py`` ->
     ``setup``) instead of picking up the root directory name. This must equal the
     ID semantic subagents generate, or AST and semantic extraction split a file
-    into two disconnected ghost nodes (#1033)."""
-    return _make_id(_file_stem(rel_path))
+    into two disconnected ghost nodes (#1033).
+
+    Exception: Godot scene/resource files (``.tscn``/``.tres``) tag the extension
+    onto the id (``tank.tscn`` -> ``tank_tank_tscn``). They are GDScript-fork-only,
+    get no semantic extraction (so the #1033 contract does not apply), and would
+    otherwise collide with a same-stem sibling script (``tank.gd`` and ``tank.tscn``
+    both -> ``tank_tank``), which the collision disambiguator then renames apart,
+    leaving the scene->script edges dangling."""
+    base = _make_id(_file_stem(rel_path))
+    if rel_path.suffix in _EXT_TAGGED_FILE_SUFFIXES:
+        return f"{base}_{rel_path.suffix.lstrip('.')}"
+    return base
 
 
 _TSCONFIG_ALIAS_CACHE: dict[str, dict[str, str]] = {}

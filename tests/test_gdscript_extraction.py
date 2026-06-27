@@ -411,3 +411,31 @@ def test_emit_on_undeclared_signal_no_dangling_edge(tmp_path):
     for e in result["edges"]:
         if e["relation"] in ("emits", "connected_to"):
             assert e["source"] in node_ids and e["target"] in node_ids
+
+
+def test_same_stem_scene_and_script_do_not_collide(tmp_path):
+    """tank.gd and tank.tscn (same dir+stem) must not collapse to one node id,
+    or the scene->script imports_from / instances edges dangle (idiomatic Godot)."""
+    tmp_path = tmp_path.resolve()
+    (tmp_path / "project.godot").write_text("config_version=5\n")
+    d = tmp_path / "tank"
+    d.mkdir()
+    (d / "tank.gd").write_text("extends Node\n\nfunc _ready():\n\tpass\n")
+    (d / "tank.tscn").write_text(
+        '[gd_scene load_steps=2 format=3]\n\n'
+        '[ext_resource type="Script" path="res://tank/tank.gd" id="1_s"]\n\n'
+        '[node name="Tank" type="Node"]\nscript = ExtResource("1_s")\n'
+    )
+    enemy = tmp_path / "enemy.tscn"
+    enemy.write_text(
+        '[gd_scene load_steps=2 format=3]\n\n'
+        '[ext_resource type="PackedScene" path="res://tank/tank.tscn" id="1_t"]\n\n'
+        '[node name="Enemy" type="Node"]\n\n'
+        '[node name="T" parent="." instance=ExtResource("1_t")]\n'
+    )
+    result = extract([d / "tank.gd", d / "tank.tscn", enemy], cache_root=tmp_path)
+    node_ids = {n["id"] for n in result["nodes"]}
+    impf = [e for e in result["edges"] if e["relation"] == "imports_from"]
+    inst = [e for e in result["edges"] if e["relation"] == "instances"]
+    assert impf and all(e["target"] in node_ids for e in impf), "imports_from target dangles"
+    assert inst and all(e["target"] in node_ids for e in inst), "instances target dangles"
