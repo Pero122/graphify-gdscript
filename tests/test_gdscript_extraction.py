@@ -398,3 +398,16 @@ def test_signal_connect_creates_connected_to_edge(tmp_path):
             if e["relation"] == "connected_to" and e["source"] == signal_nid
             and e["target"] == cb_nid]
     assert conn, "died -> _on_died connected_to edge missing"
+
+
+def test_emit_on_undeclared_signal_no_dangling_edge(tmp_path):
+    gd = tmp_path / "user.gd"
+    # EventBus.changed is an autoload signal — NOT locally declared here.
+    gd.write_text("extends Node\n\nfunc go():\n\tEventBus.changed.emit()\n")
+    result = extract_gdscript(gd)
+    assert not [e for e in result["edges"] if e["relation"] == "emits"]
+    # Every emit/connect edge endpoint must be a known node (no dangling).
+    node_ids = {n["id"] for n in result["nodes"]}
+    for e in result["edges"]:
+        if e["relation"] in ("emits", "connected_to"):
+            assert e["source"] in node_ids and e["target"] in node_ids
