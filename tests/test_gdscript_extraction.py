@@ -12,7 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from graphify.detect import CODE_EXTENSIONS
-from graphify.extract import _make_id, extract_gdscript
+from graphify.extract import _make_id, extract, extract_gdscript
 
 
 def _write(path: Path, body: str) -> Path:
@@ -167,3 +167,92 @@ def test_load_inside_function_creates_import_edge(tmp_path):
     )
     result = extract_gdscript(gd)
     assert _make_id(str(tmp_path / "data" / "cfg.tres")) in _targets(result, relation="imports")
+
+
+# ── v2: cross-file member-call resolution (autoload + class_name) ─────────────
+
+def _calls(result: dict) -> set[tuple[str, str]]:
+    return _edges(result, "calls")
+
+
+def test_autoload_method_call_resolves_cross_file(tmp_path):
+    # GameState is registered as an autoload singleton in project.godot; a call to
+    # GameState.reset() in another file must resolve to reset() in game_state.gd.
+    _write(
+        tmp_path / "project.godot",
+        '[application]\n\n[autoload]\n\nGameState="*res://game_state.gd"\n',
+    )
+    target = _write(
+        tmp_path / "game_state.gd",
+        "extends Node\nclass_name GameState\n\nfunc reset() -> void:\n\tpass\n",
+    )
+    caller = _write(
+        tmp_path / "player.gd",
+        "extends Node\n\nfunc _ready() -> void:\n\tGameState.reset()\n",
+    )
+    result = extract([target, caller], cache_root=tmp_path)
+    reset_ids = {
+        n["id"] for n in result["nodes"]
+        if n.get("label") == "reset()" and str(n.get("source_file", "")).endswith("game_state.gd")
+    }
+    assert reset_ids, "reset() node missing"
+    assert any(t in reset_ids for (_s, t) in _calls(result)), \
+        "no cross-file call edge to GameState.reset()"
+
+
+def test_class_name_method_call_resolves_cross_file(tmp_path):
+    # A global class_name (no autoload) is also a script identity: LeadAim.compute()
+    # must resolve to compute() in the file declaring `class_name LeadAim`.
+    _write(tmp_path / "project.godot", "[application]\n")
+    target = _write(
+        tmp_path / "lead_aim.gd",
+        "extends Node\nclass_name LeadAim\n\nfunc compute() -> int:\n\treturn 1\n",
+    )
+    caller = _write(
+        tmp_path / "turret.gd",
+        "extends Node\n\nfunc fire() -> void:\n\tLeadAim.compute()\n",
+    )
+    result = extract([target, caller], cache_root=tmp_path)
+    compute_ids = {
+        n["id"] for n in result["nodes"]
+        if n.get("label") == "compute()" and str(n.get("source_file", "")).endswith("lead_aim.gd")
+    }
+    assert compute_ids, "compute() node missing"
+    assert any(t in compute_ids for (_s, t) in _calls(result)), \
+        "no cross-file call edge to LeadAim.compute()"
+
+
+def test_ambiguous_class_name_receiver_not_resolved(tmp_path):
+    # Two files both claim `class_name Dup` (a malformed corpus). The single-
+    # definition god-node guard must bail rather than pick one arbitrarily.
+    _write(tmp_path / "project.godot", "[application]\n")
+    a = _write(tmp_path / "a.gd", "extends Node\nclass_name Dup\n\nfunc go() -> void:\n\tpass\n")
+    b = _write(tmp_path / "b.gd", "extends Node\nclass_name Dup\n\nfunc go() -> void:\n\tpass\n")
+    caller = _write(
+        tmp_path / "caller.gd",
+        "extends Node\n\nfunc run() -> void:\n\tDup.go()\n",
+    )
+    result = extract([a, b, caller], cache_root=tmp_path)
+    go_ids = {n["id"] for n in result["nodes"] if n.get("label") == "go()"}
+    assert not (go_ids & {t for (_s, t) in _calls(result)}), \
+        "ambiguous Dup.go() should not resolve to either go()"
+
+
+def test_lowercase_receiver_not_cross_file_resolved(tmp_path):
+    # A lowercase receiver is an instance/local/builtin (`velocity.reset()`), not a
+    # script identity — it must never resolve to a same-named top-level function in
+    # another file, even when one exists.
+    _write(tmp_path / "project.godot", "[application]\n")
+    other = _write(tmp_path / "other.gd", "extends Node\n\nfunc reset() -> void:\n\tpass\n")
+    caller = _write(
+        tmp_path / "mover.gd",
+        "extends Node\n\nvar velocity := Vector3.ZERO\n\nfunc step() -> void:\n\tvelocity.reset()\n",
+    )
+    result = extract([other, caller], cache_root=tmp_path)
+    reset_ids = {
+        n["id"] for n in result["nodes"]
+        if n.get("label") == "reset()" and str(n.get("source_file", "")).endswith("other.gd")
+    }
+    assert reset_ids, "reset() node missing"
+    assert not (reset_ids & {t for (_s, t) in _calls(result)}), \
+        "lowercase velocity.reset() must not resolve cross-file"

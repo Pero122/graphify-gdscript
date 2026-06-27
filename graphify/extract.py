@@ -3642,6 +3642,17 @@ def _extract_generic(
                 if first is not None and first.type == "identifier":
                     callee_name = _read_text(first, source)
                     is_member_call = node.type == "attribute_call"
+                    # Capture a simple-identifier receiver (`GameState` in
+                    # `GameState.reset()`) so cross-file resolution can map it
+                    # through the class_name registry / autoload table. The receiver
+                    # is the first identifier child of the enclosing `attribute`
+                    # node; only capitalized receivers (autoloads, class_names) are
+                    # deferred to the cross-file pass at the `member_receiver` guard
+                    # below (#1446-style), so instance/Vector calls stay in-file.
+                    if is_member_call and node.parent is not None and node.parent.type == "attribute":
+                        recv = node.parent.children[0] if node.parent.children else None
+                        if recv is not None and recv.type == "identifier":
+                            member_receiver = _read_text(recv, source)
             else:
                 # Generic: get callee from call_function_field
                 func_node = node.child_by_field_name(config.call_function_field) if config.call_function_field else None
@@ -9505,6 +9516,157 @@ def _resolve_python_member_calls(
         })
 
 
+def _gdscript_autoload_map(proj_root: Path) -> dict[str, str]:
+    """Parse the ``[autoload]`` section of ``project.godot`` into
+    ``autoload_name -> absolute script path``.
+
+    Entries look like ``GameState="*res://scripts/game_state.gd"``; the leading
+    ``*`` (singleton-enabled flag) and surrounding quotes are stripped, and the
+    ``res://`` path is resolved against the project root.
+    """
+    out: dict[str, str] = {}
+    try:
+        text = (proj_root / "project.godot").read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return out
+    in_section = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_section = s == "[autoload]"
+            continue
+        if not in_section or s.startswith(";") or "=" not in s:
+            continue
+        name, _, val = s.partition("=")
+        name = name.strip()
+        val = val.strip().strip('"').strip("'").lstrip("*")
+        if name and val.startswith("res://"):
+            out[name] = str(proj_root / val[len("res://"):])
+    return out
+
+
+def _resolve_gdscript_member_calls(
+    per_file: list[dict],
+    all_nodes: list[dict],
+    all_edges: list[dict],
+) -> None:
+    """Resolve cross-file GDScript member calls (``GameState.reset()``) to the
+    method defined in the receiver's script.
+
+    The shared cross-file call pass drops every ``is_member_call`` (bare method
+    names collide and inflate god-nodes). For GDScript, a *capitalized* receiver
+    is a global script identity — either a ``class_name`` or a ``project.godot``
+    autoload singleton — which names exactly one script file. This pass maps the
+    receiver to that file node (class_name registry + autoload table), then to the
+    top-level function the file ``contains`` whose name matches the callee, and
+    emits an EXTRACTED ``calls`` edge. Purely additive (only member calls the
+    shared pass skipped), with a single-definition god-node guard.
+
+    File node ids are remapped to the canonical ``{parent}_{stem}`` form before
+    this runs, so the autoload table keys off ``source_file`` (still absolute
+    here; relativized only after the member-call passes) rather than recomputing
+    an id from the resolved path.
+
+    Must run after id-disambiguation so node ids and caller_nids are final.
+    """
+    def _key(label: str) -> str:
+        return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
+
+    # class_name -> file node ids (the gdscript_class_name attr lives on the file
+    # node; its id is already final). len != 1 is the god-node guard.
+    class_name_to_files: dict[str, list[str]] = {}
+    file_nid_by_path: dict[str, str] = {}
+    a_gd_source: Path | None = None
+    for n in all_nodes:
+        cn = n.get("gdscript_class_name")
+        if cn:
+            class_name_to_files.setdefault(_key(cn), []).append(n["id"])
+        sf = n.get("source_file")
+        if sf and str(sf).endswith(".gd"):
+            sf_path = Path(sf)
+            if a_gd_source is None:
+                a_gd_source = sf_path
+            # The file node is the one whose label is the bare filename (functions
+            # carry `name()` labels); map its resolved path to its final id.
+            if n.get("label") == sf_path.name:
+                try:
+                    file_nid_by_path[str(sf_path.resolve())] = n["id"]
+                except Exception:
+                    file_nid_by_path[str(sf_path)] = n["id"]
+    if a_gd_source is None:
+        return
+
+    # autoload_name -> file node id, via project.godot (nearest upward).
+    autoload_to_file: dict[str, str] = {}
+    proj_root = next((p for p in (a_gd_source.parent, *a_gd_source.parents)
+                      if (p / "project.godot").exists()), None)
+    if proj_root is not None:
+        for name, abspath in _gdscript_autoload_map(proj_root).items():
+            try:
+                key = str(Path(abspath).resolve())
+            except Exception:
+                key = abspath
+            fnid = file_nid_by_path.get(key)
+            if fnid:
+                autoload_to_file[_key(name)] = fnid
+    if not class_name_to_files and not autoload_to_file:
+        return
+
+    # (file_nid, method_key) -> top-level function node id, from `contains` edges
+    # to function-labelled nodes (label ends with "()").
+    node_by_id: dict[str, dict] = {n.get("id"): n for n in all_nodes}
+    func_index: dict[tuple[str, str], str] = {}
+    for e in all_edges:
+        if e.get("relation") != "contains":
+            continue
+        tnode = node_by_id.get(e.get("target"))
+        if tnode is None:
+            continue
+        label = str(tnode.get("label", ""))
+        if label.endswith("()"):
+            func_index[(e.get("source"), _key(label))] = tnode["id"]
+
+    all_raw_calls: list[dict] = []
+    for result in per_file:
+        all_raw_calls.extend(result.get("raw_calls", []))
+
+    existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
+    for rc in all_raw_calls:
+        if not rc.get("is_member_call"):
+            continue
+        receiver = rc.get("receiver")
+        callee = rc.get("callee")
+        caller = rc.get("caller_nid")
+        if not receiver or not callee or not caller:
+            continue
+        # Only a capitalized receiver is a global script identity; instance / local
+        # / builtin receivers (`velocity`, `self`, `position`) never collide here.
+        if not receiver[:1].isupper():
+            continue
+        rk = _key(receiver)
+        candidates = sorted(set(class_name_to_files.get(rk, [])
+                                + ([autoload_to_file[rk]] if rk in autoload_to_file else [])))
+        if len(candidates) != 1:  # absent or ambiguous -> bail (god-node guard)
+            continue
+        func_nid = func_index.get((candidates[0], _key(callee)))
+        if not func_nid or func_nid == caller:
+            continue
+        if (caller, func_nid) in existing_pairs:
+            continue
+        existing_pairs.add((caller, func_nid))
+        all_edges.append({
+            "source": caller,
+            "target": func_nid,
+            "relation": "calls",
+            "context": "call",
+            "confidence": "EXTRACTED",
+            "confidence_score": 1.0,
+            "source_file": rc.get("source_file", ""),
+            "source_location": rc.get("source_location"),
+            "weight": 1.0,
+        })
+
+
 def extract_objc(path: Path) -> dict:
     """Extract interfaces, implementations, protocols, methods, and imports from .m/.mm/.h files."""
     try:
@@ -13547,6 +13709,17 @@ def extract(
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("Python member-call resolution failed, skipping: %s", exc)
+
+    # Cross-file GDScript member-call resolution (class_name + autoload). Same
+    # shape as the Swift/Python passes: additive, runs after id-disambiguation,
+    # single-definition god-node guard.
+    gd_paths = [p for p in paths if p.suffix == ".gd"]
+    if gd_paths:
+        try:
+            _resolve_gdscript_member_calls(per_file, all_nodes, all_edges)
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("GDScript member-call resolution failed, skipping: %s", exc)
 
     # Relativize source_file fields so paths are portable across machines (#555)
     for item in all_nodes + all_edges:
