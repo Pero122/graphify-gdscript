@@ -293,3 +293,19 @@ def test_tres_ext_resource_creates_imports_from_edge(tmp_path):
     result = extract_tres(res)
     targets = {e["target"] for e in result["edges"] if e["relation"] == "imports_from"}
     assert _make_id(str(tmp_path / "stats.gd")) in targets
+
+
+def test_tscn_instance_creates_instances_edge(tmp_path):
+    from graphify.extract import extract_tscn
+    (tmp_path / "project.godot").write_text("config_version=5\n")
+    (tmp_path / "bullet.tscn").write_text("[gd_scene format=3]\n")
+    scene = tmp_path / "tank.tscn"
+    scene.write_text(
+        '[gd_scene load_steps=2 format=3]\n\n'
+        '[ext_resource type="PackedScene" path="res://bullet.tscn" id="1_bul"]\n\n'
+        '[node name="Tank" type="Node2D"]\n\n'
+        '[node name="Bullet" parent="." instance=ExtResource("1_bul")]\n'
+    )
+    result = extract_tscn(scene)
+    inst = {e["target"] for e in result["edges"] if e["relation"] == "instances"}
+    assert _make_id(str(tmp_path / "bullet.tscn")) in inst
