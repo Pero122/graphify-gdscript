@@ -309,3 +309,60 @@ def test_tscn_instance_creates_instances_edge(tmp_path):
     result = extract_tscn(scene)
     inst = {e["target"] for e in result["edges"] if e["relation"] == "instances"}
     assert _make_id(str(tmp_path / "bullet.tscn")) in inst
+
+
+def test_tscn_connection_resolves_to_method_cross_file(tmp_path):
+    # Resolve to avoid the macOS /var -> /private/var symlink mismatch, which would
+    # otherwise break the import-evidence lookup (a tmpdir artifact, not real-corpus).
+    tmp_path = tmp_path.resolve()
+    (tmp_path / "project.godot").write_text("config_version=5\n")
+    player = tmp_path / "player.gd"
+    player.write_text("extends Node\n\nfunc _on_pressed():\n\tpass\n")
+    scene = tmp_path / "ui.tscn"
+    scene.write_text(
+        '[gd_scene load_steps=2 format=3]\n\n'
+        '[ext_resource type="Script" path="res://player.gd" id="1_p"]\n\n'
+        '[node name="UI" type="Control"]\n'
+        'script = ExtResource("1_p")\n\n'
+        '[node name="Btn" type="Button" parent="."]\n\n'
+        '[connection signal="pressed" from="Btn" to="UI" method="_on_pressed"]\n'
+    )
+    result = extract([player, scene], cache_root=tmp_path)
+    # Find the resolved func node by label+source (ids get relativized in extract()).
+    func_ids = {
+        n["id"] for n in result["nodes"]
+        if n.get("label") == "_on_pressed()"
+        and str(n.get("source_file", "")).endswith("player.gd")
+    }
+    assert func_ids, "_on_pressed() node missing"
+    calls = [e for e in result["edges"]
+             if e["relation"] == "calls" and e["target"] in func_ids]
+    assert calls, "connection method did not resolve to player.gd::_on_pressed()"
+    # The calls edge source must be a real node id (not a stale/dangling id).
+    node_ids = {n["id"] for n in result["nodes"]}
+    assert all(e["source"] in node_ids for e in calls), "calls edge source is dangling"
+    # imports_from supplies module evidence -> the call is promoted to EXTRACTED.
+    assert any(e.get("confidence") == "EXTRACTED" for e in calls)
+
+
+def test_tscn_connection_disambiguates_via_imports_from(tmp_path):
+    """The load-bearing imports_from decision: when the connection method name is
+    defined in TWO files but the scene only imports ONE, module evidence must
+    resolve the call to the imported file's method (not the other)."""
+    tmp_path = tmp_path.resolve()
+    (tmp_path / "project.godot").write_text("config_version=5\n")
+    (tmp_path / "a.gd").write_text("extends Node\n\nfunc _on_hit():\n\tpass\n")
+    (tmp_path / "b.gd").write_text("extends Node\n\nfunc _on_hit():\n\tpass\n")
+    scene = tmp_path / "s.tscn"
+    scene.write_text(
+        '[gd_scene load_steps=2 format=3]\n\n'
+        '[ext_resource type="Script" path="res://a.gd" id="1_a"]\n\n'
+        '[node name="S" type="Node"]\nscript = ExtResource("1_a")\n\n'
+        '[connection signal="hit" from="S" to="." method="_on_hit"]\n'
+    )
+    result = extract([tmp_path / "a.gd", tmp_path / "b.gd", scene], cache_root=tmp_path)
+    id_to_file = {n["id"]: str(n.get("source_file", "")) for n in result["nodes"]}
+    targets = [id_to_file.get(e["target"], "") for e in result["edges"]
+               if e["relation"] == "calls"]
+    assert any(t.endswith("a.gd") for t in targets), "did not resolve to imported a.gd"
+    assert not any(t.endswith("b.gd") for t in targets), "wrongly resolved to b.gd"

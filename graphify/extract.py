@@ -13589,6 +13589,14 @@ def extract(
                 e["source"] = id_remap[e["source"]]
             if e.get("target") in id_remap:
                 e["target"] = id_remap[e["target"]]
+        # raw_calls may carry a FILE node id as caller_nid (e.g. a .tscn
+        # [connection] whose caller is the scene file node). id_remap rewrote
+        # that file node's id on nodes/edges above; rewrite the raw_call too,
+        # or the resulting cross-file `calls` edge would dangle on a stale source.
+        for rc in all_raw_calls:
+            cn = rc.get("caller_nid")
+            if cn in id_remap:
+                rc["caller_nid"] = id_remap[cn]
     if prefix_remap:
         sym_remap: dict[str, str] = {}
         for n in all_nodes:
