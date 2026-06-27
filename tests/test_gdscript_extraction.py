@@ -256,3 +256,10 @@ def test_lowercase_receiver_not_cross_file_resolved(tmp_path):
     assert reset_ids, "reset() node missing"
     assert not (reset_ids & {t for (_s, t) in _calls(result)}), \
         "lowercase velocity.reset() must not resolve cross-file"
+
+
+# ── v3 Slice A: .tscn/.tres scene extraction ─────────────────────────────────
+
+def test_tscn_tres_in_code_extensions():
+    assert ".tscn" in CODE_EXTENSIONS
+    assert ".tres" in CODE_EXTENSIONS
