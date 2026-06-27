@@ -30,6 +30,7 @@ dependencies = [
     "tree-sitter-scala>=0.23,<0.27",
     "tree-sitter-php>=0.23,<0.25",
     "tree-sitter-swift>=0.7,<0.9",
+    "tree-sitter-language-pack>=1.11,<2.0",  # GDScript grammar (no standalone wheel)
     "tree-sitter-lua>=0.2,<0.6",
     "tree-sitter-zig>=1.0,<2.0",
     "tree-sitter-powershell>=0.26,<0.28",

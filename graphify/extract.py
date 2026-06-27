@@ -434,6 +434,7 @@ def _resolve_js_module_path(raw: str | Path, start_dir: Path | None = None) -> P
 class LanguageConfig:
     ts_module: str                                   # e.g. "tree_sitter_python"
     ts_language_fn: str = "language"                 # attr to call: e.g. tslang.language()
+    ts_lang_pack: str = ""                           # if set, load grammar via tree_sitter_language_pack.get_language(name)
 
     class_types: frozenset = frozenset()
     function_types: frozenset = frozenset()
@@ -2341,6 +2342,24 @@ _SWIFT_CONFIG = LanguageConfig(
     import_handler=_import_swift,
 )
 
+# GDScript (Godot). No standalone tree-sitter wheel exists, so the grammar is
+# loaded from tree-sitter-language-pack via ``ts_lang_pack``. ``ts_module`` is a
+# logical id used only as the per-language discriminator in walk_calls etc.
+# Grammar shape: function_definition(name/body), inner class_definition(name/
+# class_body), free ``call`` (callee = unnamed first child) and method
+# ``attribute_call`` (nested in ``attribute``). Both call forms are resolved in
+# the dedicated walk_calls branch since the callee sits in no field.
+_GDSCRIPT_CONFIG = LanguageConfig(
+    ts_module="tree_sitter_gdscript",
+    ts_lang_pack="gdscript",
+    class_types=frozenset({"class_definition"}),
+    function_types=frozenset({"function_definition"}),
+    call_types=frozenset({"call", "attribute_call"}),
+    call_function_field="",
+    body_fallback_child_types=("class_body",),
+    function_boundary_types=frozenset({"function_definition"}),
+)
+
 # ── Generic extractor ─────────────────────────────────────────────────────────
 
 def _extract_generic(
@@ -2353,15 +2372,22 @@ def _extract_generic(
     mask the wrapper and parse just the embedded ``<script>``.
     """
     try:
-        mod = importlib.import_module(config.ts_module)
         from tree_sitter import Language, Parser
-        lang_fn = getattr(mod, config.ts_language_fn, None)
-        if lang_fn is None:
-            # Fallback for PHP: try "language_php" then "language"
-            lang_fn = getattr(mod, "language", None)
-        if lang_fn is None:
-            return {"nodes": [], "edges": [], "error": f"No language function in {config.ts_module}"}
-        language = Language(lang_fn())
+        if config.ts_lang_pack:
+            # Grammars with no standalone PyPI wheel (e.g. gdscript) ship in
+            # tree-sitter-language-pack, whose get_language() already returns a
+            # Language — do not re-wrap it in Language().
+            from tree_sitter_language_pack import get_language
+            language = get_language(config.ts_lang_pack)
+        else:
+            mod = importlib.import_module(config.ts_module)
+            lang_fn = getattr(mod, config.ts_language_fn, None)
+            if lang_fn is None:
+                # Fallback for PHP: try "language_php" then "language"
+                lang_fn = getattr(mod, "language", None)
+            if lang_fn is None:
+                return {"nodes": [], "edges": [], "error": f"No language function in {config.ts_module}"}
+            language = Language(lang_fn())
     except ImportError:
         return {"nodes": [], "edges": [], "error": f"{config.ts_module} not installed"}
     except TypeError as e:
@@ -3608,6 +3634,14 @@ def _extract_generic(
                     raw = _read_text(type_node, source).split("<", 1)[0].strip()
                     if raw:
                         callee_name = raw.rsplit(".", 1)[-1]
+            elif config.ts_module == "tree_sitter_gdscript":
+                # Two call shapes, callee in no field:
+                #   free call    → (call (identifier) (arguments))
+                #   method call  → (attribute … (attribute_call (identifier) (arguments)))
+                first = node.children[0] if node.children else None
+                if first is not None and first.type == "identifier":
+                    callee_name = _read_text(first, source)
+                    is_member_call = node.type == "attribute_call"
             else:
                 # Generic: get callee from call_function_field
                 func_node = node.child_by_field_name(config.call_function_field) if config.call_function_field else None
@@ -5863,6 +5897,125 @@ def extract_lua(path: Path) -> dict:
 def extract_swift(path: Path) -> dict:
     """Extract classes, structs, protocols, functions, imports, and calls from a .swift file."""
     return _extract_generic(path, _SWIFT_CONFIG)
+
+
+def _gdscript_augment(path: Path, result: dict) -> None:
+    """Add the GDScript-specific structure the generic extractor cannot express:
+
+    - ``extends X``        → ``inherits`` edge (+ a per-file base-type anchor node)
+    - ``class_name X``     → records ``gdscript_class_name`` on the file node
+    - ``signal s(...)``    → a signal node + ``defines`` edge from the file
+    - member ``var``/``const`` (file or inner-class scope) → a node + ``defines``
+      edge, with ``gdscript_exported`` flagged for ``@export``. Function-local
+      vars are skipped (noise).
+    - ``preload``/``load("res://…")`` anywhere → ``imports`` edge to the resolved
+      file (``res://`` resolves against the dir holding ``project.godot``).
+    """
+    try:
+        from tree_sitter import Parser
+        from tree_sitter_language_pack import get_language
+        source = path.read_bytes()
+        root = Parser(get_language("gdscript")).parse(source).root_node
+    except Exception:
+        return
+
+    str_path = str(path)
+    file_nid = _make_id(str_path)
+    nodes = result.setdefault("nodes", [])
+    edges = result.setdefault("edges", [])
+    seen = {n.get("id") for n in nodes}
+    file_node = next((n for n in nodes if n.get("id") == file_nid), None)
+
+    def text(n) -> str:
+        return source[n.start_byte:n.end_byte].decode("utf-8", errors="replace")
+
+    def add_node(nid: str, label: str, line: int, **extra) -> None:
+        if nid in seen:
+            return
+        seen.add(nid)
+        nodes.append({
+            "id": nid, "label": label, "file_type": "code",
+            "source_file": str_path, "source_location": f"L{line}", **extra,
+        })
+
+    def add_edge(tgt: str, relation: str, line: int) -> None:
+        edges.append({
+            "source": file_nid, "target": tgt, "relation": relation,
+            "confidence": "EXTRACTED", "source_file": str_path,
+            "source_location": f"L{line}", "weight": 1.0,
+        })
+
+    # Resolve res:// against the Godot project root (nearest project.godot upward).
+    proj_root = next((p for p in (path.parent, *path.parents)
+                      if (p / "project.godot").exists()), None)
+
+    def emit_resource_dep(call_node, line: int) -> None:
+        callee = call_node.children[0] if call_node.children else None
+        if callee is None or callee.type != "identifier" or text(callee) not in ("preload", "load"):
+            return
+        args = call_node.child_by_field_name("arguments")
+        arg = next((text(c) for c in args.children if c.type == "string"), None) if args else None
+        if not arg:
+            return
+        res = arg.strip().strip("'").strip('"')
+        if res.startswith("res://") and proj_root is not None:
+            add_edge(_make_id(str(proj_root / res[len("res://"):])), "imports", line)
+
+    def walk(node) -> None:
+        t = node.type
+        line = node.start_point[0] + 1
+        if t == "extends_statement":
+            base = next((text(c).strip() for c in node.children if c.type == "type"), "")
+            if base:
+                bnid = _make_id(str_path, "extends", base)
+                add_node(bnid, base, line, gdscript_kind="base_type")
+                add_edge(bnid, "inherits", line)
+        elif t == "class_name_statement":
+            nm = node.child_by_field_name("name")
+            if nm is not None and file_node is not None:
+                file_node["gdscript_class_name"] = text(nm)
+        elif t == "signal_statement":
+            nm = node.child_by_field_name("name")
+            if nm is not None:
+                name = text(nm)
+                snid = _make_id(str_path, "signal", name)
+                add_node(snid, name, line, gdscript_kind="signal")
+                add_edge(snid, "defines", line)
+        elif t in ("variable_statement", "const_statement"):
+            # Members only: declared at file scope or directly inside a class body.
+            parent = node.parent
+            if parent is not None and parent.type in ("source", "class_body", "class_definition"):
+                nm = node.child_by_field_name("name")
+                if nm is not None:
+                    name = text(nm)
+                    exported = any(c.type == "annotations" and "@export" in text(c) for c in node.children)
+                    extra = {"gdscript_kind": "const" if t == "const_statement" else "var"}
+                    if exported:
+                        extra["gdscript_exported"] = True
+                    vnid = _make_id(str_path, name)
+                    add_node(vnid, name, line, **extra)
+                    add_edge(vnid, "defines", line)
+            # Resource dep in an initializer (e.g. const X = preload(...)).
+            val = node.child_by_field_name("value")
+            if val is not None and val.type == "call":
+                emit_resource_dep(val, line)
+        elif t == "call":
+            callee = node.children[0] if node.children else None
+            if callee is not None and callee.type == "identifier" and text(callee) in ("preload", "load"):
+                emit_resource_dep(node, line)
+        for c in node.children:
+            walk(c)
+
+    walk(root)
+
+
+def extract_gdscript(path: Path) -> dict:
+    """Extract functions, inner classes, calls, inheritance (``extends``), the
+    ``class_name`` identity, signals, member vars/consts (``@export`` flagged),
+    and ``preload``/``load`` resource deps from a Godot ``.gd`` file."""
+    result = _extract_generic(path, _GDSCRIPT_CONFIG)
+    _gdscript_augment(path, result)
+    return result
 
 
 # ── Julia extractor (custom walk) ────────────────────────────────────────────
@@ -12758,6 +12911,7 @@ _DISPATCH: dict[str, Any] = {
     ".scala": extract_scala,
     ".php": extract_php,
     ".swift": extract_swift,
+    ".gd": extract_gdscript,
     ".lua": extract_lua,
     ".luau": extract_lua,
     ".toc": extract_lua,
